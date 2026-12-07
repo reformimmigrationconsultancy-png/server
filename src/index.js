@@ -56,6 +56,10 @@ const stageRoutes = require('./routes/stages');
 // Connect to MongoDB
 connectDB().then(async () => {
   try {
+    // Hydrate persistent Meta / integration settings from MongoDB into process.env
+    const metaTokenManager = require('./utils/metaTokenManager');
+    await metaTokenManager.getConfig();
+
     const Client = require('./models/Client');
     const { Conversation, Message } = require('./models/Conversation');
 
@@ -111,9 +115,18 @@ connectDB().then(async () => {
 const app = express();
 const server = http.createServer(app);
 
-// Middleware to log requests and strip /lead prefix if present
+// Middleware to log requests, collapse accidental double slashes (e.g. //webhook/facebook), and strip /lead prefix
 app.use((req, res, next) => {
   console.log(`🔍 [REQUEST] ${req.method} ${req.url}`);
+
+  // Collapse multiple consecutive slashes in path (fixes //webhook/facebook)
+  const qIdx = req.url.indexOf('?');
+  const rawPath = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+  const rawQuery = qIdx >= 0 ? req.url.slice(qIdx) : '';
+  const collapsedPath = rawPath.replace(/\/{2,}/g, '/');
+  if (collapsedPath !== rawPath) {
+    req.url = collapsedPath + rawQuery;
+  }
 
   // Strip /lead prefix for internal routing if it exists
   if (req.url.startsWith('/lead')) {
@@ -224,13 +237,15 @@ app.get('/webhook/whatsapp', (req, res) => {
 });
 
 // ✅ FACEBOOK WEBHOOK VERIFY
-app.get('/webhook/facebook', (req, res) => {
+app.get('/webhook/facebook', async (req, res) => {
   console.log('📡 [Webhook] Incoming verification request:', req.query);
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const VERIFY_TOKEN = process.env.META_VERIFY_TOKEN || "manpreet";
+  const metaTokenManager = require('./utils/metaTokenManager');
+  const metaConfig = await metaTokenManager.getConfig().catch(() => metaTokenManager.getCachedConfig());
+  const VERIFY_TOKEN = metaConfig.verifyToken || process.env.META_VERIFY_TOKEN || "manpreet";
 
   if (mode === 'subscribe' && token === VERIFY_TOKEN) {
     console.log('✅ [Webhook] Verified successfully!');
@@ -243,7 +258,7 @@ app.get('/webhook/facebook', (req, res) => {
 
 // Meta Signature Verification
 const crypto = require('crypto');
-function verifyMetaSignature(req) {
+function verifyMetaSignature(req, appSecret) {
   const signature = req.headers['x-hub-signature-256'];
   if (!signature) {
     console.warn('⚠️ [Webhook] Missing x-hub-signature-256 header');
@@ -256,7 +271,7 @@ function verifyMetaSignature(req) {
   }
   
   const expectedSignature = 'sha256=' + crypto
-    .createHmac('sha256', process.env.META_APP_SECRET || '')
+    .createHmac('sha256', appSecret || process.env.META_APP_SECRET || '')
     .update(req.rawBody)
     .digest('hex');
     
@@ -269,7 +284,7 @@ function verifyMetaSignature(req) {
     }
     const match = crypto.timingSafeEqual(sigBuf, expectedBuf);
     if (!match) {
-      console.error('❌ [Webhook] Signature mismatch. Check META_APP_SECRET in your .env or environment variables.');
+      console.error('❌ [Webhook] Signature mismatch. Check META_APP_SECRET in Meta Settings or environment variables.');
     }
     return match;
   } catch (err) {
@@ -278,7 +293,7 @@ function verifyMetaSignature(req) {
   }
 }
 
-// Log and check webhook event to prevent duplicates
+// Log and check webhook event to prevent duplicates while allowing retries on previously failed events
 async function logWebhookEvent(eventId, eventType, platform, payload, status = 'success', errorMessage = null) {
   try {
     const WebhookLog = require('./models/WebhookLog');
@@ -296,6 +311,22 @@ async function logWebhookEvent(eventId, eventType, platform, payload, status = '
           return { isDuplicate: true };
         }
       }
+
+      await WebhookLog.findOneAndUpdate(
+        { eventId },
+        {
+          $set: {
+            eventType,
+            platform,
+            payload,
+            status,
+            errorMessage,
+            processedAt: new Date()
+          }
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+      return { isDuplicate: false };
     }
     await WebhookLog.create({
       eventId,
@@ -634,15 +665,19 @@ app.post(['/api/leads/public', '/api/clients/public', '/webhook/website'], async
 });
 
 // ✅ FACEBOOK WEBHOOK RECEIVE MESSAGE
-app.post('/webhook/facebook', (req, res) => {
+app.post('/webhook/facebook', async (req, res) => {
   // 1. Instantly return 200 OK to prevent Meta from timing out and resending
   res.status(200).send('EVENT_RECEIVED');
 
-  // 2. Validate Signature if SECRET is available
-  if (process.env.META_APP_SECRET && req.headers['x-hub-signature-256']) {
-    if (!verifyMetaSignature(req)) {
+  // 2. Validate Signature if App Secret is configured
+  const metaTokenManager = require('./utils/metaTokenManager');
+  const metaConfig = await metaTokenManager.getConfig().catch(() => metaTokenManager.getCachedConfig());
+  const activeAppSecret = metaConfig.appSecret || process.env.META_APP_SECRET;
+
+  if (activeAppSecret && req.headers['x-hub-signature-256']) {
+    if (!verifyMetaSignature(req, activeAppSecret)) {
       console.error('❌ [Webhook] Invalid Meta Signature');
-      logWebhookEvent(`sig_fail_${Date.now()}`, 'signature_verification', 'facebook', { headers: req.headers, body: req.body }, 'failed', 'Invalid Meta Signature').catch(() => {});
+      logWebhookEvent(`sig_fail_${Date.now()}`, 'signature_verification', 'facebook', { body: req.body }, 'invalid_signature', 'Invalid Meta Signature (check META_APP_SECRET)').catch(() => {});
       return; // Stop processing
     }
   }
@@ -775,12 +810,17 @@ io.on('connection', (socket) => {
   });
 });
 
-// Meta Leads Auto-Sync Service (Runs in background)
+// Meta Leads Auto-Sync Service (Runs in background only when a token is configured)
 const messenger = require('./services/messenger');
+const metaTokenManager = require('./utils/metaTokenManager');
 async function runMetaLeadsSync() {
-  console.log('🔄 [Auto-Sync Service] Checking Meta Leads & Webhook subscriptions in background...');
   try {
-    // Auto-subscribe page to webhooks to ensure continuous real-time delivery
+    const config = await metaTokenManager.getConfig();
+    if (!config.pageAccessToken && !config.userAccessToken) {
+      return; // Skip silently until token is configured
+    }
+
+    console.log('🔄 [Auto-Sync Service] Checking Meta Leads & Webhook subscriptions in background...');
     await messenger.subscribePageToWebhooks().catch(() => {});
 
     const syncedCount = await messenger.syncHistoricalLeads(app);
@@ -792,12 +832,11 @@ async function runMetaLeadsSync() {
   }
 }
 
-// Start auto-sync on server boot (wait 10 seconds to allow server to fully initialize)
-// setTimeout(() => {
-//   runMetaLeadsSync();
-//   // Run every 10 minutes (600,000 ms)
-//   setInterval(runMetaLeadsSync, 10 * 60 * 1000);
-// }, 10000);
+// Start safety-net auto-sync 30 seconds after server boot, then every 10 minutes
+setTimeout(() => {
+  runMetaLeadsSync();
+  setInterval(runMetaLeadsSync, 10 * 60 * 1000);
+}, 30000);
 
 // Render 24/7 Keep-Alive Self-Ping Service
 const axios = require('axios');

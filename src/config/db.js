@@ -9,10 +9,10 @@ const connectDB = async () => {
     const conn = await mongoose.connect(mongoUri);
     console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
 
-    // Auto-seed default admin account if it does not exist
+    // Auto-seed default admin account only if no admin user exists yet
     const adminEmail = 'admin@crm.com';
-    const adminExists = await User.findOne({ email: adminEmail });
-    if (!adminExists) {
+    const anyAdminExists = await User.findOne({ role: 'admin' });
+    if (!anyAdminExists) {
       await User.create({
         name: 'Maninder Pal Singh',
         email: adminEmail,

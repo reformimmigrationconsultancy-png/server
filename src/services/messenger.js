@@ -1,17 +1,16 @@
 const axios = require('axios');
 const axiosRetry = require('axios-retry').default;
-const { Conversation, Message } = require('../models/Conversation');
 const Client = require('../models/Client');
+const metaTokenManager = require('../utils/metaTokenManager');
 
 // Configure retry logic to prevent rate-limiting and handle transient errors
 axiosRetry(axios, {
-  retries: 3, // Number of retries
+  retries: 3,
   retryDelay: (retryCount) => {
     console.log(`⏳ [MessengerService] Retrying request... Attempt ${retryCount}`);
-    return retryCount * 2000; // time interval between retries
+    return retryCount * 2000;
   },
   retryCondition: (error) => {
-    // Retry if rate-limited (429) or internal server errors (5xx)
     return error.response?.status === 429 || error.response?.status >= 500 || axiosRetry.isNetworkOrIdempotentRequestError(error);
   },
 });
@@ -26,23 +25,71 @@ class MessengerService {
     this.whatsappToken = process.env.WHATSAPP_TOKEN;
     this.whatsappPhoneId = process.env.WHATSAPP_PHONE_ID;
     this.metaAccessToken = process.env.META_ACCESS_TOKEN;
-    this.pageId = process.env.FB_PAGE_ID;
-    this._pageToken = null; // Cache for Page Access Token
-    this._pageName = null;  // Cache for Page Name
+    this._pageId = null;
+    this._pageToken = null;
+    this._pageName = null;
+  }
+
+  get pageId() {
+    return this._pageId || metaTokenManager.getCachedConfig().pageId || '104743795363403';
+  }
+  set pageId(val) {
+    this._pageId = val;
+  }
+
+  invalidateCache() {
+    this._pageToken = null;
+    this._pageName = null;
+    this._pageId = null;
+    this.metaAccessToken = null;
   }
 
   /**
-   * Subscribe Facebook Page to Webhooks (Leadgen, Messages, Feed)
-   * This is required for Facebook to deliver real-time Lead Ads to our webhook URL
+   * Check which apps are currently subscribed to webhooks on this Page
+   */
+  async getSubscribedApps(suppliedToken = null) {
+    const config = await metaTokenManager.getConfig();
+    const pageId = config.pageId;
+    const token = suppliedToken || await this.getPageAccessToken();
+
+    if (!pageId) return { success: false, error: 'Page ID is not configured', pageId: null, apps: [] };
+    if (!token) return { success: false, error: 'No Page Access Token available', pageId, apps: [] };
+
+    try {
+      const response = await axios.get(`https://graph.facebook.com/v18.0/${pageId}/subscribed_apps`, {
+        params: { access_token: token }
+      });
+      return {
+        success: true,
+        pageId,
+        apps: response.data?.data || []
+      };
+    } catch (err) {
+      const errorMsg = err.response?.data?.error?.message || err.message;
+      return { success: false, error: errorMsg, pageId, apps: [] };
+    }
+  }
+
+  /**
+   * Subscribe Facebook Page to Webhooks (Leadgen)
+   * Required for Facebook to deliver real-time Lead Ads to our webhook URL
    */
   async subscribePageToWebhooks(suppliedToken = null) {
     try {
-      const token = suppliedToken || this._pageToken || process.env.META_PAGE_ACCESS_TOKEN || process.env.META_ACCESS_TOKEN;
-      if (!token) throw new Error('No Page Access Token available for webhook subscription');
+      const config = await metaTokenManager.getConfig();
+      const pageId = config.pageId;
+      if (!pageId) {
+        throw new Error('Facebook Page ID is not configured (missing FB_PAGE_ID / META_PAGE_ID)');
+      }
 
-      console.log(`📡 [MessengerService] Subscribing Page ${this.pageId} to leadgen webhooks only...`);
+      const token = suppliedToken || this._pageToken || config.pageAccessToken || config.userAccessToken;
+      if (!token) {
+        throw new Error('No Meta Page Access Token available for webhook subscription');
+      }
+
+      console.log(`📡 [MessengerService] Subscribing Page ${pageId} to leadgen webhooks...`);
       const response = await axios.post(
-        `https://graph.facebook.com/v18.0/${this.pageId}/subscribed_apps`,
+        `https://graph.facebook.com/v18.0/${pageId}/subscribed_apps`,
         null,
         {
           params: {
@@ -52,56 +99,54 @@ class MessengerService {
         }
       );
 
-      console.log(`✅ [MessengerService] Page successfully subscribed to Meta Webhooks:`, response.data);
-      return { success: true, data: response.data };
+      console.log('✅ [MessengerService] Page successfully subscribed to Meta Webhooks:', response.data);
+      return { success: true, data: response.data, pageId };
     } catch (err) {
-      console.warn(`⚠️ [MessengerService] Webhook subscription notice:`, err.response?.data?.error?.message || err.message);
-      return { success: false, error: err.response?.data?.error?.message || err.message };
+      const errMsg = err.response?.data?.error?.message || err.message;
+      console.warn('⚠️ [MessengerService] Webhook subscription notice:', errMsg);
+      return { success: false, error: errMsg };
     }
   }
 
   /**
-   * Get Page Access Token from environment or cache.
-   * Ensures the token is upgraded to a Permanent Page Access Token and Page is subscribed to webhooks.
+   * Get Page Access Token from DB/environment or cache.
+   * Ensures User Tokens are upgraded to Page Tokens when possible.
    */
   async getPageAccessToken() {
+    const config = await metaTokenManager.getConfig();
+    this._pageId = config.pageId;
+    if (config.pageName) this._pageName = config.pageName;
+
     if (this._pageToken) return this._pageToken;
 
-    try {
-      console.log('📡 [MessengerService] Validating and resolving Meta Access Token...');
-      const tokenToUse = process.env.META_PAGE_ACCESS_TOKEN || process.env.META_ACCESS_TOKEN || this.metaAccessToken;
-      if (!tokenToUse) {
-        throw new Error('No Meta tokens found in .env');
-      }
+    const tokenToUse = config.pageAccessToken || config.userAccessToken || this.metaAccessToken;
+    if (!tokenToUse) {
+      throw new Error('No Meta access token configured. Please paste a token in Settings > Integrations > Facebook.');
+    }
 
-      const metaTokenManager = require('../utils/metaTokenManager');
+    try {
+      console.log('📡 [MessengerService] Resolving Meta Access Token...');
       const type = await metaTokenManager.getTokenType(tokenToUse);
 
       if (type === 'PAGE') {
-        console.log('✅ [MessengerService] Token is a valid Page Access Token.');
         this._pageToken = tokenToUse;
         process.env.META_PAGE_ACCESS_TOKEN = tokenToUse;
-        metaTokenManager.writeEnv('META_PAGE_ACCESS_TOKEN', tokenToUse);
-        
-        // Auto-subscribe page to webhooks in background
-        this.subscribePageToWebhooks(tokenToUse).catch(() => {});
         return this._pageToken;
       }
 
-      // If it's a User Token, upgrade it to Permanent Page Token
-      console.log('📡 [MessengerService] Token is a User Token. Upgrading to Permanent Page Token...');
+      console.log('📡 [MessengerService] Token is a User Token. Resolving Page Token...');
       const result = await metaTokenManager.convertAndSave(tokenToUse);
       this._pageToken = result.token;
+      this._pageName = result.pageName;
       process.env.META_PAGE_ACCESS_TOKEN = result.token;
-      
-      // Auto-subscribe page to webhooks in background
-      this.subscribePageToWebhooks(result.token).catch(() => {});
       return this._pageToken;
     } catch (error) {
       console.error('❌ [MessengerService] Token Resolution Error:', error.message);
-      // Fallback to whatever token is in memory
-      this._pageToken = process.env.META_PAGE_ACCESS_TOKEN || process.env.META_ACCESS_TOKEN || this.metaAccessToken;
-      return this._pageToken;
+      if (config.pageAccessToken) {
+        this._pageToken = config.pageAccessToken;
+        return this._pageToken;
+      }
+      throw error;
     }
   }
 
@@ -111,15 +156,17 @@ class MessengerService {
   async getPageName() {
     if (this._pageName) return this._pageName;
     try {
+      const config = await metaTokenManager.getConfig();
+      const pageId = config.pageId;
       const token = await this.getPageAccessToken();
-      if (!token) return 'Facebook Page';
-      
-      console.log(`📡 [MessengerService] Fetching Page Name for ID: ${this.pageId}...`);
-      const response = await axios.get(`https://graph.facebook.com/v18.0/${this.pageId}`, {
+      if (!token || !pageId) return config.pageName || 'Facebook Page';
+
+      console.log(`📡 [MessengerService] Fetching Page Name for ID: ${pageId}...`);
+      const response = await axios.get(`https://graph.facebook.com/v18.0/${pageId}`, {
         params: { access_token: token, fields: 'name' }
       });
-      
-      this._pageName = response.data.name;
+
+      this._pageName = response.data.name || config.pageName || 'Facebook Page';
       console.log(`✅ [MessengerService] Page Name Cached: ${this._pageName}`);
       return this._pageName;
     } catch (err) {
@@ -142,7 +189,7 @@ class MessengerService {
         `https://graph.facebook.com/v18.0/${this.whatsappPhoneId}/messages`,
         {
           messaging_product: 'whatsapp',
-          to: to.replace('+', ''), // Remove + for WhatsApp API
+          to: to.replace('+', ''),
           type: 'text',
           text: { body: text },
         },
@@ -166,13 +213,13 @@ class MessengerService {
   async sendFacebookMessage(recipientId, content, imageUrl = null, localFilePath = null) {
     const sendRequest = async (isRetryWithTag = false) => {
       const token = await this.getPageAccessToken();
+      const pageId = this.pageId;
       if (!token) throw new Error('Could not obtain Page Access Token');
 
       let data;
       let headers = {};
 
       if (localFilePath) {
-        // Send image as a file (Form-Data)
         const fs = require('fs');
         const FormData = require('form-data');
         const form = new FormData();
@@ -190,11 +237,10 @@ class MessengerService {
           }
         }));
         form.append('filedata', fs.createReadStream(localFilePath));
-        
+
         data = form;
         headers = form.getHeaders();
       } else if (imageUrl) {
-        // Send image via URL
         data = {
           messaging_type: isRetryWithTag ? 'MESSAGE_TAG' : 'RESPONSE',
           recipient: { id: recipientId },
@@ -209,7 +255,6 @@ class MessengerService {
           data.tag = 'HUMAN_AGENT';
         }
       } else {
-        // Send text only
         data = {
           messaging_type: isRetryWithTag ? 'MESSAGE_TAG' : 'RESPONSE',
           recipient: { id: recipientId },
@@ -221,7 +266,7 @@ class MessengerService {
       }
 
       return axios.post(
-        `https://graph.facebook.com/v18.0/${this.pageId}/messages`,
+        `https://graph.facebook.com/v18.0/${pageId}/messages`,
         data,
         {
           params: { access_token: token },
@@ -231,24 +276,23 @@ class MessengerService {
     };
 
     try {
-      // First attempt: standard RESPONSE type
       const response = await sendRequest(false);
-      console.log(`✅ [MessengerService] Facebook API Success:`, response.data);
+      console.log('✅ [MessengerService] Facebook API Success:', response.data);
       return response.data;
     } catch (error) {
       const errorDetail = error.response?.data || error.message;
       const errorMessage = errorDetail.error?.message || error.message;
-      
-      const is24hError = errorMessage.includes('outside of allowed window') || 
-                         errorMessage.includes('24 hour messaging window') || 
-                         errorMessage.includes('24-hour') || 
+
+      const is24hError = errorMessage.includes('outside of allowed window') ||
+                         errorMessage.includes('24 hour messaging window') ||
+                         errorMessage.includes('24-hour') ||
                          errorDetail.error?.code === 10;
-      
+
       if (is24hError) {
-        console.warn(`⚠️ [MessengerService] 24h window limit hit. Retrying with HUMAN_AGENT message tag...`);
+        console.warn('⚠️ [MessengerService] 24h window limit hit. Retrying with HUMAN_AGENT message tag...');
         try {
           const retryResponse = await sendRequest(true);
-          console.log(`✅ [MessengerService] Facebook API Success (Retry with HUMAN_AGENT):`, retryResponse.data);
+          console.log('✅ [MessengerService] Facebook API Success (Retry with HUMAN_AGENT):', retryResponse.data);
           return retryResponse.data;
         } catch (retryError) {
           const retryErrorDetail = retryError.response?.data || retryError.message;
@@ -268,6 +312,7 @@ class MessengerService {
   async fetchMetaConversations(platform = 'messenger') {
     try {
       const token = await this.getPageAccessToken();
+      const pageId = this.pageId;
       if (!token) {
         console.warn(`⚠️ Page Access Token is missing. Sync for ${platform} aborted.`);
         return [];
@@ -275,11 +320,11 @@ class MessengerService {
 
       console.log(`📡 [MessengerService] Fetching ${platform} conversations...`);
       const response = await axios.get(
-        `https://graph.facebook.com/v18.0/${this.pageId}/conversations`,
+        `https://graph.facebook.com/v18.0/${pageId}/conversations`,
         {
           params: {
             access_token: token,
-            platform: platform, // 'messenger' for FB, 'instagram' for IG
+            platform: platform,
             fields: 'id,updated_time,participants,messages.limit(10){message,from,created_time,attachments{image_data,audio_data,video_data,file_url,name,size}}'
           },
         }
@@ -293,30 +338,18 @@ class MessengerService {
     }
   }
 
-  /**
-   * Fetch recent Facebook Messenger conversations
-   */
   async fetchFacebookConversations() {
     return this.fetchMetaConversations('messenger');
   }
 
-  /**
-   * Fetch recent Instagram Direct conversations
-   */
   async fetchInstagramConversations() {
     return this.fetchMetaConversations('instagram');
   }
 
-  /**
-   * Sync all platforms (Facebook & Instagram) - Disabled to only allow Lead Ads
-   */
   async syncAll(app = null) {
     return { fbCount: 0, igCount: 0 };
   }
 
-  /**
-   * Reusable sync logic for a specific platform - Disabled for direct messages
-   */
   async syncPlatform(platform, app = null) {
     return 0;
   }
@@ -331,10 +364,9 @@ class MessengerService {
       if (!token) throw new Error('Could not obtain Page Access Token for lead retrieval');
 
       console.log(`📡 [MessengerService] Fetching lead details for ID: ${leadgenId}`);
-      
+
       let leadData = null;
 
-      // Tier 1: Attempt to fetch with extended campaign and ad metadata
       try {
         const fields = 'created_time,id,ad_id,form_id,field_data,campaign_name,campaign_id,adset_name,ad_name';
         const response = await axios.get(`https://graph.facebook.com/v18.0/${leadgenId}`, {
@@ -342,8 +374,7 @@ class MessengerService {
         });
         leadData = response.data;
       } catch (tier1Err) {
-        console.warn(`⚠️ [MessengerService] Extended lead fields fetch failed. Falling back to core fields:`, tier1Err.response?.data?.error?.message || tier1Err.message);
-        // Tier 2: Fallback to core fields guaranteed to be available on all Lead nodes
+        console.warn('⚠️ [MessengerService] Extended lead fields fetch failed. Falling back to core fields:', tier1Err.response?.data?.error?.message || tier1Err.message);
         const coreFields = 'created_time,id,ad_id,form_id,field_data';
         const fallbackRes = await axios.get(`https://graph.facebook.com/v18.0/${leadgenId}`, {
           params: { access_token: token, fields: coreFields }
@@ -351,14 +382,14 @@ class MessengerService {
         leadData = fallbackRes.data;
       }
 
-      console.log(`✅ [MessengerService] Lead details fetched:`, JSON.stringify(leadData, null, 2));
+      console.log('✅ [MessengerService] Lead details fetched:', JSON.stringify(leadData, null, 2));
 
-      // Map the field_data to a standardized object
       const mappedData = {
         externalId: leadData.id,
         createdTime: leadData.created_time || new Date().toISOString(),
         adId: leadData.ad_id,
         formId: leadData.form_id,
+        formName: 'Lead Ad',
         campaignName: leadData.campaign_name,
         adSetName: leadData.adset_name,
         adName: leadData.ad_name,
@@ -376,12 +407,26 @@ class MessengerService {
         console.warn('⚠️ [MessengerService] Failed to fetch Page Name for lead:', pageErr.message);
       }
 
+      // Fetch human-readable Form Name if form_id exists
+      if (leadData.form_id) {
+        try {
+          const formRes = await axios.get(`https://graph.facebook.com/v18.0/${leadData.form_id}`, {
+            params: { access_token: token, fields: 'name' }
+          });
+          if (formRes.data?.name) {
+            mappedData.formName = formRes.data.name;
+          }
+        } catch (formErr) {
+          console.warn('⚠️ [MessengerService] Could not fetch form name:', formErr.response?.data?.error?.message || formErr.message);
+        }
+      }
+
       if (leadData.field_data) {
         leadData.field_data.forEach(field => {
           const rawName = (field.name || '').trim();
           const name = rawName.toLowerCase();
           const value = field.values && field.values.length > 0 ? String(field.values[0]).trim() : '';
-          
+
           if (!value) return;
 
           if (name === 'full_name' || name === 'fullname' || name === 'name' || name === 'your_name' || name === 'full name' || name.includes('full_name') || name.includes('fullname') || name === 'your_full_name' || name === 'applicant_name') {
@@ -391,17 +436,15 @@ class MessengerService {
           } else if (name === 'last_name' || name === 'lname' || name === 'last name' || name.includes('last_name')) {
             mappedData.lastName = value;
           } else if (name.includes('email')) {
-            mappedData.email = value;
+            mappedData.email = value.toLowerCase();
           } else if (name.includes('phone') || name.includes('mobile') || name.includes('contact') || name.includes('cell') || name.includes('number')) {
             mappedData.phone = value;
           } else if (name.includes('city') || name.includes('location') || name.includes('address')) {
             mappedData.city = value;
             mappedData.customFields[rawName] = value;
           } else {
-            // Save non-standard responses in customFields
             mappedData.customFields[rawName] = value;
-            
-            // Check for numeric values for loan or property
+
             const cleanNum = parseInt(String(value).replace(/[^0-9]/g, ''), 10);
             if (!isNaN(cleanNum) && cleanNum > 0) {
               if (name.includes('loan') || name.includes('mortgage') || name.includes('borrow')) {
@@ -413,7 +456,6 @@ class MessengerService {
           }
         });
 
-        // Construct fullName if missing
         if (!mappedData.fullName && (mappedData.firstName || mappedData.lastName)) {
           mappedData.fullName = `${mappedData.firstName || ''} ${mappedData.lastName || ''}`.trim();
         }
@@ -432,28 +474,45 @@ class MessengerService {
    */
   async syncHistoricalLeads(app = null) {
     try {
+      const config = await metaTokenManager.getConfig();
+      const pageId = config.pageId;
+      if (!pageId) {
+        throw new Error('Facebook Page ID is missing. Configure FB_PAGE_ID (104743795363403) in Meta Settings.');
+      }
+
       const token = await this.getPageAccessToken();
       if (!token) throw new Error('Could not obtain Page Access Token for lead sync');
 
-      console.log(`📡 [MessengerService] Fetching Leadgen Forms for Page: ${this.pageId}`);
+      console.log(`📡 [MessengerService] Fetching Leadgen Forms for Page: ${pageId}`);
       const pageName = await this.getPageName();
-      
+
       // Auto-subscribe page to webhooks during sync
       this.subscribePageToWebhooks(token).catch(() => {});
 
-      // 1. Get all forms for this page (including active & archived)
-      let forms = [];
+      const CUTOFF_DATE = new Date(process.env.LEADS_SYNC_CUTOFF || '2026-11-01T00:00:00Z');
+
+      // 1. Get all forms for this page (paginated)
+      const forms = [];
+      let formsUrl = `https://graph.facebook.com/v18.0/${pageId}/leadgen_forms`;
+      let formsParams = { access_token: token, fields: 'id,name,status,leads_count,created_time', limit: 100 };
+
       try {
-        const formsRes = await axios.get(`https://graph.facebook.com/v18.0/${this.pageId}/leadgen_forms`, {
-          params: { access_token: token, fields: 'id,name,status,leads_count,created_time', limit: 100 }
-        });
-        forms = formsRes.data.data || [];
+        while (formsUrl) {
+          const formsRes = await axios.get(formsUrl, {
+            params: formsUrl.includes('?') ? {} : formsParams
+          });
+          if (Array.isArray(formsRes.data?.data)) {
+            forms.push(...formsRes.data.data);
+          }
+          formsUrl = formsRes.data?.paging?.next || null;
+          formsParams = {};
+        }
       } catch (pageFormsErr) {
-        console.warn('⚠️ [MessengerService] Error fetching forms for configured page, trying basic forms query:', pageFormsErr.response?.data?.error?.message || pageFormsErr.message);
-        const fallbackForms = await axios.get(`https://graph.facebook.com/v18.0/${this.pageId}/leadgen_forms`, {
+        console.warn('⚠️ [MessengerService] Error fetching forms with extended fields, trying basic query:', pageFormsErr.response?.data?.error?.message || pageFormsErr.message);
+        const fallbackForms = await axios.get(`https://graph.facebook.com/v18.0/${pageId}/leadgen_forms`, {
           params: { access_token: token, limit: 100 }
         });
-        forms = fallbackForms.data.data || [];
+        forms.push(...(fallbackForms.data.data || []));
       }
 
       console.log(`📋 [MessengerService] Found ${forms.length} Leadgen Forms on Page.`);
@@ -461,8 +520,7 @@ class MessengerService {
 
       for (const form of forms) {
         console.log(`🔍 [MessengerService] Syncing leads from form: "${form.name}" (ID: ${form.id})`);
-        
-        // 2. Get leads for each form with full pagination traversal
+
         const fields = 'created_time,id,ad_id,form_id,field_data,campaign_name,campaign_id,adset_name,ad_name';
         let leadsUrl = `https://graph.facebook.com/v18.0/${form.id}/leads`;
         let leadsParams = { access_token: token, fields, limit: 100 };
@@ -471,8 +529,8 @@ class MessengerService {
           console.log(`📡 [MessengerService] Querying leads page for form ${form.id}...`);
           let leadsData = null;
           try {
-            const leadsRes = await axios.get(leadsUrl, { 
-              params: leadsUrl.includes('?') ? {} : leadsParams 
+            const leadsRes = await axios.get(leadsUrl, {
+              params: leadsUrl.includes('?') ? {} : leadsParams
             });
             leadsData = leadsRes.data;
           } catch (fetchErr) {
@@ -482,13 +540,11 @@ class MessengerService {
             });
             leadsData = fallbackRes.data;
           }
-          
+
           const leads = leadsData?.data || [];
-          
+
           for (const rawLead of leads) {
-            // Strictly ignore old leads (prior to November 2026) so only fresh leads are ever synced
             const leadCreated = new Date(rawLead.created_time || Date.now());
-            const CUTOFF_DATE = new Date(process.env.LEADS_SYNC_CUTOFF || '2026-11-01T00:00:00Z');
             if (leadCreated < CUTOFF_DATE) {
               continue;
             }
@@ -515,7 +571,7 @@ class MessengerService {
                 const rawName = (field.name || '').trim();
                 const name = rawName.toLowerCase();
                 const value = field.values && field.values.length > 0 ? String(field.values[0]).trim() : '';
-                
+
                 if (!value) return;
 
                 if (name === 'full_name' || name === 'fullname' || name === 'name' || name === 'your_name' || name === 'full name' || name.includes('full_name') || name.includes('fullname') || name === 'your_full_name' || name === 'applicant_name') {
@@ -525,7 +581,7 @@ class MessengerService {
                 } else if (name === 'last_name' || name === 'lname' || name === 'last name' || name.includes('last_name')) {
                   leadDetails.lastName = value;
                 } else if (name.includes('email')) {
-                  leadDetails.email = value;
+                  leadDetails.email = value.toLowerCase();
                 } else if (name.includes('phone') || name.includes('mobile') || name.includes('contact') || name.includes('cell') || name.includes('number')) {
                   leadDetails.phone = value;
                 } else if (name.includes('city') || name.includes('location') || name.includes('address')) {
@@ -549,8 +605,7 @@ class MessengerService {
               }
             }
 
-            // Check if lead already exists
-            const existing = await Client.findOne({ 
+            const existing = await Client.findOne({
               $or: [
                 { externalId: leadDetails.externalId },
                 { email: leadDetails.email && leadDetails.email !== '' ? leadDetails.email : '____never____' }
@@ -585,7 +640,6 @@ class MessengerService {
                 totalSynced++;
                 console.log(`✅ [MessengerService] Created new Client: ${client.fullName} (${client._id})`);
 
-                // Emit to Socket.io to notify UI in real-time
                 if (app) {
                   const io = app.get('io');
                   if (io) {
@@ -595,13 +649,12 @@ class MessengerService {
                 }
               } catch (dbErr) {
                 if (dbErr.code === 11000) {
-                  console.warn(`ℹ️ [MessengerService] Client with externalId ${leadDetails.externalId} was created concurrently. Skipping.`);
+                  console.warn(`ℹ️ [MessengerService] Client with externalId ${leadDetails.externalId} already exists. Skipping.`);
                 } else {
                   console.error(`❌ [MessengerService] DB Save Error for lead ${leadDetails.externalId}:`, dbErr.message);
                 }
               }
             } else {
-              // Update externalId / custom fields if missing
               let updated = false;
               if (!existing.externalId) {
                 existing.externalId = leadDetails.externalId;
@@ -617,23 +670,20 @@ class MessengerService {
             }
           }
 
-          // Advance to next page of leads
           leadsUrl = leadsData?.paging?.next || null;
-          leadsParams = {}; // Parameters already embedded in next page URL
+          leadsParams = {};
 
           if (leadsUrl) {
-            // Throttling: Pause 300ms between paginated requests
             await sleep(300);
           }
         }
-        
-        // Sleep between forms
+
         await sleep(400);
       }
 
-      // 3. Sync directly from Facebook Ad Account campaigns (bypasses any form permission blocks)
-      const adAccountId = process.env.FB_AD_ACCOUNT_ID || 'act_836740425703894';
-      const userToken = process.env.META_ACCESS_TOKEN || token;
+      // 3. Optional fallback: sync directly from Facebook Ad Account campaigns if user token has ads permissions
+      const adAccountId = config.adAccountId || process.env.FB_AD_ACCOUNT_ID || 'act_836740425703894';
+      const userToken = config.userAccessToken || process.env.META_ACCESS_TOKEN || token;
       if (adAccountId && userToken) {
         try {
           console.log(`📡 [MessengerService] Syncing leads directly from Ad Account: ${adAccountId}`);
@@ -649,6 +699,9 @@ class MessengerService {
                 const res = await axios.get(adLeadsUrl, { params: adLeadsUrl.includes('?') ? {} : adLeadsParams });
                 const leads = res.data.data || [];
                 for (const rawLead of leads) {
+                  const leadCreated = new Date(rawLead.created_time || Date.now());
+                  if (leadCreated < CUTOFF_DATE) continue;
+
                   const externalId = rawLead.id;
                   const existing = await Client.findOne({ externalId });
                   if (existing) continue;
@@ -713,7 +766,7 @@ class MessengerService {
                   }
                 }
                 adLeadsUrl = res.data.paging?.next || null;
-              } catch (adLeadsErr) {
+              } catch {
                 adLeadsUrl = null;
               }
             }
@@ -723,6 +776,7 @@ class MessengerService {
         }
       }
 
+      await metaTokenManager.saveConfig({ lastSyncedAt: new Date() }).catch(() => {});
       console.log(`✅ [MessengerService] Historical lead sync complete. Total new leads: ${totalSynced}`);
       return totalSynced;
     } catch (error) {
