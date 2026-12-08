@@ -768,6 +768,43 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
 
 
+// Public Meta App Compliance Pages (Privacy Policy & User Data Deletion)
+app.get('/privacy-policy', (req, res) => {
+  res.status(200).type('html').send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Privacy Policy - Reform Immigration Consultancy CRM</title></head>
+<body style="font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#1e293b;">
+  <h1>Privacy Policy</h1>
+  <p><strong>Organization:</strong> Reform Immigration Consultancy</p>
+  <p><strong>Contact Email:</strong> Info@reformimmigration.ca</p>
+  <p>This CRM application securely collects and processes lead inquiries submitted voluntarily through official Reform Immigration Consultancy Meta Lead Ads forms, website forms, and connected messaging channels strictly for immigration consultation and client support purposes.</p>
+  <p>Lead contact information (such as name, email address, phone number, and inquiry responses) is stored securely, is never sold or shared with unauthorized third parties, and is accessible only to authorized Reform Immigration Consultancy staff.</p>
+</body>
+</html>`);
+});
+
+app.get('/data-deletion', (req, res) => {
+  res.status(200).type('html').send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>User Data Deletion - Reform Immigration Consultancy CRM</title></head>
+<body style="font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#1e293b;">
+  <h1>User Data Deletion Instructions</h1>
+  <p><strong>Organization:</strong> Reform Immigration Consultancy</p>
+  <p>If you submitted a lead or inquiry to Reform Immigration Consultancy and wish to request permanent deletion of your personal data from our CRM system, please send an email to <a href="mailto:Info@reformimmigration.ca">Info@reformimmigration.ca</a> with the subject line <strong>"Data Deletion Request"</strong> and include the email address or phone number used in your inquiry.</p>
+  <p>All verified data deletion requests are processed and removed permanently within 7 business days.</p>
+</body>
+</html>`);
+});
+
+app.post('/data-deletion', (req, res) => {
+  const confirmationCode = `del_${Date.now()}`;
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  res.status(200).json({
+    url: `${baseUrl}/data-deletion`,
+    confirmation_code: confirmationCode
+  });
+});
+
 // Health check
 app.get('/health', (req, res) => res.json({ status: 'ok', timestamp: new Date() }));
 
