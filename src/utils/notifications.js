@@ -16,7 +16,7 @@ const sendNotificationEmail = async (subject, text, html, toEmail = null) => {
         html: finalHtml,
         text: text,
         from: process.env.SMTP_USER || 'mortgagewithmanpreet@gmail.com',
-        fromName: 'Maninder Pal Singh'
+        fromName: 'Reform Immigration Consultancy'
       });
       if (response.data && response.data.success) {
         console.log(`✅ PHP Mailer success: ${subject}`);
@@ -47,7 +47,7 @@ const sendNotificationEmail = async (subject, text, html, toEmail = null) => {
     });
 
     const mailOptions = {
-      from: `"Maninder Pal Singh" <${smtpUser}>`,
+      from: `"Reform Immigration Consultancy" <${smtpUser}>`,
       to: to,
       subject: subject,
       text: text,

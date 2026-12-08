@@ -225,12 +225,12 @@ router.post('/test-send', auth, async (req, res) => {
         html: finalHtml,
         text: renderedBody,
         from: process.env.SMTP_USER || process.env.IMAP_USER || 'mortgagewithmanpreet@gmail.com',
-        fromName: 'Maninder Pal Singh'
+        fromName: 'Reform Immigration Consultancy'
       });
     } else {
       const transporter = getTransporter();
       await transporter.sendMail({
-        from: `"Maninder Pal Singh" <${process.env.SMTP_USER || process.env.IMAP_USER || 'mortgagewithmanpreet@gmail.com'}>`,
+        from: `"Reform Immigration Consultancy" <${process.env.SMTP_USER || process.env.IMAP_USER || 'mortgagewithmanpreet@gmail.com'}>`,
         to: recipientEmail,
         subject: `[TEST EMAIL] ${renderedSubject}`,
         html: finalHtml
