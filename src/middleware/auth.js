@@ -15,6 +15,9 @@ const protect = async (req, res, next) => {
     if (!req.user) {
       return res.status(401).json({ success: false, message: 'User not found' });
     }
+    if (req.user.isActive === false) {
+      return res.status(403).json({ success: false, message: 'Your account has been deactivated by Admin. Contact Administrator.' });
+    }
     next();
   } catch (error) {
     return res.status(401).json({ success: false, message: 'Token invalid or expired' });

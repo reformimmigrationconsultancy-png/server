@@ -1,10 +1,12 @@
 const express = require('express');
 const Client = require('../models/Client');
 const Call = require('../models/Call');
+const PipelineStage = require('../models/PipelineStage');
 const { Conversation } = require('../models/Conversation');
 const { protect } = require('../middleware/auth');
 
 const router = express.Router();
+const ALLOWED_LEAD_SOURCES = ['facebook', 'instagram', 'manual', 'portal', 'website', 'google', 'whatsapp', 'call'];
 
 // GET /api/dashboard/stats
 router.get('/stats', protect, async (req, res) => {
@@ -15,17 +17,18 @@ router.get('/stats', protect, async (req, res) => {
     const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
     const isScoped = req.user.role !== 'admin' && !req.user.permissions?.viewAllLeads;
-    const baseClientFilter = { isArchived: { $ne: true }, ...(isScoped ? { assignedTo: req.user._id } : {}) };
+    const baseClientFilter = {
+      isArchived: { $ne: true },
+      source: { $in: ALLOWED_LEAD_SOURCES },
+      platformContactId: { $exists: false },
+      ...(isScoped ? { assignedTo: req.user._id } : {})
+    };
     const baseReminderFilter = isScoped ? { assignedTo: req.user._id } : {};
 
     const [
       totalLeads,
-      newLeads,
-      contacted,
-      interested,
-      docsReceived,
-      approved,
-      closed,
+      stageAgg,
+      stagesList,
       bySource,
       recentCalls,
       openConversations,
@@ -33,12 +36,11 @@ router.get('/stats', protect, async (req, res) => {
       dueTodayFollowUps,
     ] = await Promise.all([
       Client.countDocuments(baseClientFilter),
-      Client.countDocuments({ ...baseClientFilter, stage: 'new_lead' }),
-      Client.countDocuments({ ...baseClientFilter, stage: 'contacted' }),
-      Client.countDocuments({ ...baseClientFilter, stage: 'interested' }),
-      Client.countDocuments({ ...baseClientFilter, stage: 'documents_received' }),
-      Client.countDocuments({ ...baseClientFilter, stage: 'approved' }),
-      Client.countDocuments({ ...baseClientFilter, stage: 'closed' }),
+      Client.aggregate([
+        { $match: baseClientFilter },
+        { $group: { _id: '$stage', count: { $sum: 1 } } },
+      ]),
+      PipelineStage.find().sort({ order: 1, createdAt: 1 }).lean(),
       Client.aggregate([
         { $match: baseClientFilter },
         { $group: { _id: '$source', count: { $sum: 1 } } },
@@ -60,6 +62,25 @@ router.get('/stats', protect, async (req, res) => {
       })
     ]);
 
+    const stageCountMap = {};
+    for (const row of stageAgg) {
+      stageCountMap[row._id || 'new_lead'] = row.count;
+    }
+
+    const newLeads = stageCountMap.new_lead || 0;
+    const contacted = stageCountMap.contacted || 0;
+    const interested = stageCountMap.interested || 0;
+    const docsReceived = stageCountMap.documents_received || 0;
+    const approved = stageCountMap.approved || 0;
+    const closed = stageCountMap.closed || 0;
+
+    const pipelineStages = stagesList.map((st) => ({
+      key: st.key,
+      title: st.title,
+      color: st.color || 'blue',
+      count: stageCountMap[st.key] || 0
+    }));
+
     const conversionRate = totalLeads > 0 ? ((closed / totalLeads) * 100).toFixed(1) : 0;
 
     res.json({
@@ -70,6 +91,7 @@ router.get('/stats', protect, async (req, res) => {
         closedDeals: closed,
         conversionRate: parseFloat(conversionRate),
         pipeline: { newLeads, contacted, interested, docsReceived, approved, closed },
+        pipelineStages,
         bySource,
         recentCalls,
         openConversations,

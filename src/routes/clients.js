@@ -45,19 +45,43 @@ function triggerBackgroundLeadSync(app) {
     });
 }
 
+const ALLOWED_LEAD_SOURCES = ['facebook', 'instagram', 'manual', 'portal', 'website', 'google', 'whatsapp', 'call'];
+
+const isStaffScoped = (user) => user.role !== 'admin' && !user.permissions?.viewAllLeads;
+
+const canAccessClient = (user, client) => {
+  if (!isStaffScoped(user)) return true;
+  const assignedId = client.assignedTo?._id || client.assignedTo;
+  return Boolean(assignedId && String(assignedId) === String(user._id));
+};
+
+function sanitizeClientPayload(body, isCreate = false) {
+  const payload = { ...body };
+  if ('fullName' in payload && typeof payload.fullName === 'string') {
+    payload.fullName = payload.fullName.trim();
+  }
+  if ('assignedTo' in payload) {
+    if (!payload.assignedTo || payload.assignedTo === 'unassigned') {
+      if (isCreate) delete payload.assignedTo;
+      else payload.assignedTo = null;
+    }
+  }
+  return payload;
+}
+
 // GET /api/clients
 router.get('/', protect, async (req, res) => {
   try {
     const { stage, source, search, assignedTo, page = 1, limit = 20 } = req.query;
-    // Strictly restrict to Meta Lead Ads, portal submissions, and manual deals. Exclude direct message contacts completely.
+    // Exclude direct message contacts; allow all CRM lead intake sources
     const filter = { 
       isArchived: { $ne: true }, 
-      source: { $in: ['facebook', 'instagram', 'manual', 'portal', 'website'] },
+      source: { $in: ALLOWED_LEAD_SOURCES },
       platformContactId: { $exists: false }
     };
 
     // Scoping for Staff: if staff doesn't have viewAllLeads permission, restrict strictly to assigned leads
-    if (req.user.role !== 'admin' && !req.user.permissions?.viewAllLeads) {
+    if (isStaffScoped(req.user)) {
       filter.assignedTo = req.user._id;
     } else if (assignedTo) {
       if (assignedTo === 'unassigned') {
@@ -68,7 +92,7 @@ router.get('/', protect, async (req, res) => {
     }
 
     if (stage) filter.stage = stage;
-    if (source && ['facebook', 'instagram', 'manual', 'portal', 'website'].includes(source)) filter.source = source;
+    if (source && ALLOWED_LEAD_SOURCES.includes(source)) filter.source = source;
     if (search) {
       const searchRegex = { $regex: search, $options: 'i' };
       const searchConditions = [
@@ -101,18 +125,34 @@ router.post('/', protect, async (req, res) => {
     if (req.body.source === 'email') {
       return res.status(400).json({ success: false, message: 'Email leads are disabled. Only Ads are supported.' });
     }
-    const client = await Client.create({ ...req.body });
+    const payload = sanitizeClientPayload(req.body, true);
+    if (!payload.fullName) {
+      return res.status(400).json({ success: false, message: 'Lead full name is required' });
+    }
+    if (isStaffScoped(req.user)) {
+      payload.assignedTo = req.user._id;
+    }
+
+    const created = await Client.create(payload);
+    const client = await Client.findById(created._id).populate('assignedTo', 'name email');
+
     const io = req.app.get('io');
     if (io) {
       io.emit('new_lead', client);
       io.emit('new_client', client);
     }
-    
-    // Enroll in automation workflows
-    await enrollLead(client);
+
+    try {
+      await enrollLead(client);
+    } catch (enrollErr) {
+      console.error('⚠️ [Automation] Lead enrollment skipped:', enrollErr.message);
+    }
 
     res.status(201).json({ success: true, client });
   } catch (err) {
+    if (err.name === 'CastError' || err.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: err.message });
   }
 });
@@ -125,30 +165,46 @@ router.get('/:id', protect, async (req, res) => {
       .populate('notes.createdBy', 'name');
     if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
 
-    // Scoping for Staff: verify lead is assigned to user if viewAllLeads is false
-    if (req.user.role !== 'admin' && !req.user.permissions?.viewAllLeads) {
-      const assignedId = client.assignedTo?._id || client.assignedTo;
-      if (!assignedId || String(assignedId) !== String(req.user._id)) {
-        return res.status(403).json({ success: false, message: 'Access denied: You can only view leads assigned to you.' });
-      }
+    if (!canAccessClient(req.user, client)) {
+      return res.status(403).json({ success: false, message: 'Access denied: You can only view leads assigned to you.' });
     }
 
     res.json({ success: true, client });
   } catch (err) {
+    if (err.name === 'CastError') {
+      return res.status(404).json({ success: false, message: 'Client not found' });
+    }
     res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// PUT /api/clients/:id
-router.put('/:id', protect, async (req, res) => {
+/**
+ * Shared handler for full lead updates (PUT) and partial updates such as Kanban stage moves (PATCH).
+ */
+async function updateClientHandler(req, res) {
   try {
     if (req.user.role !== 'admin' && !req.user.permissions?.editLeads) {
       return res.status(403).json({ success: false, message: 'Permission denied: You do not have permission to edit leads.' });
     }
 
-    const client = await Client.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true })
+    const existing = await Client.findById(req.params.id);
+    if (!existing) return res.status(404).json({ success: false, message: 'Client not found' });
+
+    if (!canAccessClient(req.user, existing)) {
+      return res.status(403).json({ success: false, message: 'Access denied: You can only edit leads assigned to you.' });
+    }
+
+    const updates = sanitizeClientPayload(req.body, false);
+    if ('fullName' in updates && !updates.fullName) {
+      return res.status(400).json({ success: false, message: 'Lead full name cannot be empty.' });
+    }
+    if (isStaffScoped(req.user)) {
+      delete updates.assignedTo;
+    }
+
+    const client = await Client.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true })
       .populate('assignedTo', 'name email');
-    if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
+
     const io = req.app.get('io');
     if (io) {
       io.emit('update_lead', client);
@@ -156,9 +212,15 @@ router.put('/:id', protect, async (req, res) => {
     }
     res.json({ success: true, client });
   } catch (err) {
+    if (err.name === 'CastError' || err.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: err.message });
   }
-});
+}
+
+router.put('/:id', protect, updateClientHandler);
+router.patch('/:id', protect, updateClientHandler);
 
 // DELETE /api/clients/:id (Permanent Delete with cascade cleanup)
 router.delete('/:id', protect, async (req, res) => {
@@ -171,6 +233,10 @@ router.delete('/:id', protect, async (req, res) => {
     const client = await Client.findById(clientId);
     if (!client) {
       return res.status(404).json({ success: false, message: 'Lead not found' });
+    }
+
+    if (!canAccessClient(req.user, client)) {
+      return res.status(403).json({ success: false, message: 'Access denied: You can only delete leads assigned to you.' });
     }
 
     const { Conversation, Message } = require('../models/Conversation');
@@ -223,8 +289,18 @@ router.post('/bulk-delete', protect, async (req, res) => {
     const Reminder = require('../models/Reminder');
     const AutomationExecution = require('../models/AutomationExecution');
 
+    // Enforce ownership scoping for restricted staff
+    const targetQuery = isStaffScoped(req.user)
+      ? { _id: { $in: ids }, assignedTo: req.user._id }
+      : { _id: { $in: ids } };
+    const allowedClients = await Client.find(targetQuery).select('_id');
+    const allowedIds = allowedClients.map(c => c._id);
+    if (allowedIds.length === 0) {
+      return res.status(403).json({ success: false, message: 'Access denied: No matching accessible leads found to delete.' });
+    }
+
     // 1. Delete conversations & messages
-    const conversations = await Conversation.find({ client: { $in: ids } });
+    const conversations = await Conversation.find({ client: { $in: allowedIds } });
     const convIds = conversations.map(c => c._id);
     if (convIds.length > 0) {
       await Message.deleteMany({ conversationId: { $in: convIds } });
@@ -232,11 +308,11 @@ router.post('/bulk-delete', protect, async (req, res) => {
     }
 
     // 2. Delete follow-ups & automation executions
-    await Reminder.deleteMany({ client: { $in: ids } });
-    await AutomationExecution.deleteMany({ client: { $in: ids } });
+    await Reminder.deleteMany({ client: { $in: allowedIds } });
+    await AutomationExecution.deleteMany({ client: { $in: allowedIds } });
 
     // 3. Delete clients
-    const result = await Client.deleteMany({ _id: { $in: ids } });
+    const result = await Client.deleteMany({ _id: { $in: allowedIds } });
 
     // Broadcast socket update
     const io = req.app.get('io');
@@ -258,8 +334,8 @@ router.post('/bulk-delete', protect, async (req, res) => {
 // POST /api/clients/bulk-assign (Assign multiple leads to an employee)
 router.post('/bulk-assign', protect, async (req, res) => {
   try {
-    if (req.user.role !== 'admin' && !req.user.permissions?.editLeads) {
-      return res.status(403).json({ success: false, message: 'Permission denied: You do not have permission to assign leads.' });
+    if ((req.user.role !== 'admin' && !req.user.permissions?.editLeads) || isStaffScoped(req.user)) {
+      return res.status(403).json({ success: false, message: 'Permission denied: You do not have permission to bulk assign leads.' });
     }
 
     const { ids, assignedTo } = req.body;
@@ -291,9 +367,16 @@ router.post('/bulk-assign', protect, async (req, res) => {
 // POST /api/clients/:id/notes
 router.post('/:id/notes', protect, async (req, res) => {
   try {
+    const content = String(req.body.content || '').trim();
+    if (!content) {
+      return res.status(400).json({ success: false, message: 'Note content is required' });
+    }
     const client = await Client.findById(req.params.id);
     if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
-    client.notes.push({ content: req.body.content, createdBy: req.user._id });
+    if (!canAccessClient(req.user, client)) {
+      return res.status(403).json({ success: false, message: 'Access denied: You can only add notes to your assigned leads.' });
+    }
+    client.notes.push({ content, createdBy: req.user._id });
     await client.save();
     const updated = await Client.findById(req.params.id).populate('notes.createdBy', 'name');
     res.json({ success: true, notes: updated.notes });
@@ -305,8 +388,14 @@ router.post('/:id/notes', protect, async (req, res) => {
 // POST /api/clients/:id/documents
 router.post('/:id/documents', protect, upload.single('file'), async (req, res) => {
   try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: 'No document file uploaded' });
+    }
     const client = await Client.findById(req.params.id);
     if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
+    if (!canAccessClient(req.user, client)) {
+      return res.status(403).json({ success: false, message: 'Access denied: You can only upload documents to your assigned leads.' });
+    }
     client.documents.push({
       filename: req.file.filename,
       originalName: req.file.originalname,

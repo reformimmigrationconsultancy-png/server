@@ -346,7 +346,8 @@ router.put('/:id', protect, async (req, res) => {
       });
     }
 
-    if (updates.assignedTo && updates.assignedTo.toString() !== reminder.assignedTo.toString()) {
+    const prevAssignedTo = reminder.assignedTo ? reminder.assignedTo.toString() : '';
+    if (updates.assignedTo && updates.assignedTo.toString() !== prevAssignedTo) {
       historyEntries.push({
         action: 'reassigned',
         performedBy: req.user._id,

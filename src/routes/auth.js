@@ -26,11 +26,14 @@ router.post('/register', async (req, res) => {
 router.post('/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password)
+    const cleanEmail = email ? String(email).trim().toLowerCase() : '';
+    if (!cleanEmail || !password)
       return res.status(400).json({ success: false, message: 'Email and password required' });
-    const user = await User.findOne({ email }).select('+password');
+    const user = await User.findOne({ email: cleanEmail }).select('+password');
     if (!user || !(await user.comparePassword(password)))
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    if (user.isActive === false)
+      return res.status(403).json({ success: false, message: 'Your account has been deactivated by Admin. Contact Administrator.' });
     const token = signToken(user._id);
     res.json({ success: true, token, user: { ...user.toJSON() } });
   } catch (err) {
